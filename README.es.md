@@ -1,15 +1,13 @@
 # WhatsApp Sound Sticker Bot
 
-[![CI](https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/DavidRamirez206/whatsapp-sound-sticker-bot)](https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot/releases/latest)
+[![CI](https://github.com/revanapriyandi/whatsapp-sound-sticker-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/revanapriyandi/whatsapp-sound-sticker-bot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/revanapriyandi/whatsapp-sound-sticker-bot)](https://github.com/revanapriyandi/whatsapp-sound-sticker-bot/releases/latest)
 [![Licencia: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) · **Español**
 
 La [sección de novedades del fork](README.md#features-added-in-this-fork) explica
 los recortes de video, la descarga por enlace y la publicación en canales.
-Las insignias y las descargas de ejecutables enlazan al proyecto original.
-Ejecuta el código fuente del fork para usar estas funciones.
 
 Un bot sencillo de WhatsApp que convierte un video en un **sticker animado que reproduce su sonido**.
 Envía un video con el texto `!a` a la cuenta de WhatsApp donde corre el bot y te responde con el sticker.
@@ -85,7 +83,7 @@ fines personales, no comerciales y sin spam. Eres responsable de cómo lo uses.
 
 No necesitas instalar Node.js ni FFmpeg: todo viene en el paquete.
 
-1. Abre la [última versión publicada](https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot/releases/latest).
+1. Abre la [última versión publicada](https://github.com/revanapriyandi/whatsapp-sound-sticker-bot/releases/latest).
 2. Descarga el archivo de tu sistema:
    - Windows: `whatsapp-sound-sticker-bot-vX.Y.Z-windows-x64.zip`
    - Linux: `whatsapp-sound-sticker-bot-vX.Y.Z-linux-x64.tar.gz`
@@ -236,7 +234,7 @@ Requisitos: Docker Engine 24+ con Compose v2 (Docker Desktop en Windows/macOS).
 1. Descarga los archivos del proyecto (en realidad solo hace falta `docker-compose.yml`):
 
    ```bash
-   git clone https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot.git
+   git clone https://github.com/revanapriyandi/whatsapp-sound-sticker-bot.git
    cd whatsapp-sound-sticker-bot
    cp .env.example .env        # opcional: ajusta COMMAND, MAX_SECONDS, TZ...
    ```
@@ -261,8 +259,8 @@ Requisitos: Docker Engine 24+ con Compose v2 (Docker Desktop en Windows/macOS).
    docker compose down         # detener (la sesión se conserva)
    ```
 
-La imagen es `ghcr.io/davidramirez206/whatsapp-sound-sticker-bot` (etiquetas `latest`, `1`, `1.2`,
-`1.2.0`). `docker compose up` la descarga, o la construye localmente desde el `Dockerfile` si no está
+La imagen es `ghcr.io/revanapriyandi/whatsapp-sound-sticker-bot` (etiquetas `latest`, `1`, `1.3`,
+`1.3.0`). `docker compose up` la descarga, o la construye localmente desde el `Dockerfile` si no está
 disponible. Define `TZ` (por ejemplo `TZ=America/Bogota`) para que la hora de los registros coincida con
 la tuya.
 

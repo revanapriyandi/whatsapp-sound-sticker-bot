@@ -4,7 +4,7 @@
 # executable with the same session at the same time.
 services:
   bot:
-    image: ghcr.io/davidramirez206/whatsapp-sound-sticker-bot:latest
+    image: ghcr.io/revanapriyandi/whatsapp-sound-sticker-bot:latest
     build: .
     container_name: sound-sticker-bot
     restart: unless-stopped

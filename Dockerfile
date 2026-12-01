@@ -9,7 +9,7 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean -
 FROM node:24-slim
 LABEL org.opencontainers.image.title="whatsapp-sound-sticker-bot" \
       org.opencontainers.image.description="WhatsApp bot that turns videos into animated stickers with sound." \
-      org.opencontainers.image.source="https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot" \
+      org.opencontainers.image.source="https://github.com/revanapriyandi/whatsapp-sound-sticker-bot" \
       org.opencontainers.image.licenses="MIT"
 
 RUN apt-get update \

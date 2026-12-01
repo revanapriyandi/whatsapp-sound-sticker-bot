@@ -259,7 +259,7 @@ Requisitos: Docker Engine 24+ con Compose v2 (Docker Desktop en Windows/macOS).
    docker compose down         # detener (la sesión se conserva)
    ```
 
-La imagen es `ghcr.io/revanapriyandi/whatsapp-sound-sticker-bot` (etiquetas `latest`, `1`, `1.3`,
+La imagen es `ghcr.io/revanapriyandi/whatsapp-sound-sticker-bot` (etiquetas `latest`, `1.3`,
 `1.3.0`). `docker compose up` la descarga, o la construye localmente desde el `Dockerfile` si no está
 disponible. Define `TZ` (por ejemplo `TZ=America/Bogota`) para que la hora de los registros coincida con
 la tuya.

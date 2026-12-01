@@ -259,7 +259,7 @@ Requirements: Docker Engine 24+ with Compose v2 (Docker Desktop on Windows/macOS
    docker compose down         # stop (the session is kept)
    ```
 
-The image is `ghcr.io/revanapriyandi/whatsapp-sound-sticker-bot` (tags `latest`, `1`, `1.3`, `1.3.0`).
+The image is `ghcr.io/revanapriyandi/whatsapp-sound-sticker-bot` (tags `latest`, `1.3`, `1.3.0`).
 `docker compose up` downloads it, or builds it locally from the `Dockerfile` if it is not available.
 Set `TZ` (for example `TZ=America/Bogota`) so log times match your clock.
 

@@ -14,6 +14,7 @@
  */
 
 const { log } = require('./logger');
+const { createTtlCache } = require('./ttl-cache');
 const { findBytesField, findVarint, parseRawFields } = require('./protobuf');
 
 /** Field number of the embedded audio inside `StickerMessage`. */
@@ -30,7 +31,8 @@ const SOUND_LABEL_FIELD = 25;
 const PATCHED = Symbol.for('sound-sticker-bot.encode-patched');
 
 /** @type {Map<string, Uint8Array>} fileSha256 (base64) -> encoded AudioMessage */
-const pendingAudio = new Map();
+const AUDIO_TTL_MS = 60 * 60_000;
+const pendingAudio = createTtlCache({ maxEntries: 200, ttlMs: AUDIO_TTL_MS });
 const audioByMessage = new WeakMap();
 const receivedAudio = new WeakMap();
 const receivedSoundFormat = new WeakMap();
@@ -92,7 +94,7 @@ function attachAudio(fileSha256, audioMessageBytes) {
 
 /** @param {Uint8Array} fileSha256 */
 function detachAudio(fileSha256) {
-    pendingAudio.delete(keyOf(fileSha256));
+    pendingAudio.del(keyOf(fileSha256));
 }
 
 /**
@@ -158,6 +160,6 @@ function installStickerAudioPatch(proto) {
 }
 
 module.exports = {
-    STICKER_AUDIO_FIELD, STICKER_AUDIO_TAG, attachAudio, detachAudio,
+    AUDIO_TTL_MS, STICKER_AUDIO_FIELD, STICKER_AUDIO_TAG, attachAudio, detachAudio,
     attachAudioToSticker, getReceivedStickerAudio, getReceivedSoundFormat, installStickerAudioPatch, wrapSoundSticker
 };

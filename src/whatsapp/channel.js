@@ -25,7 +25,7 @@ async function resolveChannel(sock, invite) {
     const role = metadata?.viewer_metadata?.role;
     if (metadata?.id !== jid || !['ADMIN', 'OWNER'].includes(role)) {
         const knownRole = ['GUEST', 'SUBSCRIBER'].includes(role) ? role : 'unavailable';
-        throw new Error(`Airi tidak punya akses admin ke saluran yang dikonfigurasi (${knownRole}).`);
+        throw new Error(`Akun bot tidak punya akses admin ke saluran yang dikonfigurasi (${knownRole}).`);
     }
     return { jid, name: metadata.thread_metadata?.name?.text ?? publicMetadata.thread_metadata?.name?.text ?? '' };
 }
@@ -227,8 +227,11 @@ async function relayChannelSticker(sock, channelJid, requestId, { bytes, mediaHa
     return ack.attrs.server_id;
 }
 
-async function publishChannelSticker(sock, channelJid, requestId, parts) {
-    return relayChannelSticker(sock, channelJid, requestId, await prepareChannelSticker(sock, parts));
+async function publishChannelSticker(sock, channelJid, requestId, parts, signal) {
+    signal?.throwIfAborted();
+    const sticker = await prepareChannelSticker(sock, parts);
+    signal?.throwIfAborted();
+    return relayChannelSticker(sock, channelJid, requestId, sticker);
 }
 
 async function repostChannelSticker(sock, channelJid, requestId, sticker, { isCurrent, onPublish, request = fetch }) {

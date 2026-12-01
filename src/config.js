@@ -81,13 +81,19 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
         audioLeadMs: parseNumber(env.AUDIO_LEAD_MS, 100, { min: 0, max: 2000 }),
 
         maxParallelJobs: parseNumber(env.MAX_PARALLEL_JOBS, 2, { min: 1, max: 16 }),
-        maxMessageAgeSeconds: 120,
+        maxMessageAgeSeconds: parseNumber(env.MAX_MESSAGE_AGE_SECONDS, 600, { min: 30 }),
+        catchUpOnStart: parseFlag(env.CATCH_UP_ON_START, false),
+        jobTimeoutMs: parseNumber(env.JOB_TIMEOUT_SECONDS, 300, { min: 30 }) * 1000,
+        ffmpegTimeoutMs: parseNumber(env.FFMPEG_TIMEOUT_SECONDS, 180, { min: 10 }) * 1000,
         replyToMessage: parseFlag(env.REPLY_TO_MESSAGE, true),
         groupHistoryPilot: parseFlag(env.GROUP_HISTORY_PILOT, false),
         channelInvite: /^[\da-zA-Z]{15,64}$/.test(channelInvite) ? channelInvite : '',
         channelPublisherJid: /^[1-9]\d{5,14}$/.test(channelPublisher) ? `${channelPublisher}@s.whatsapp.net` : '',
+        notifyErrors: parseFlag(env.NOTIFY_ERRORS, true),
 
         sessionDir: path.resolve(cwd, env.SESSION_DIR || 'whatsapp_session'),
+        sessionLock: parseFlag(env.SESSION_LOCK, true),
+        healthFile: env.HEALTH_FILE ? path.resolve(cwd, env.HEALTH_FILE) : null,
         pairingNumber: (env.PAIRING_NUMBER || '').replace(/\D/g, ''),
 
         saveOutputs: parseFlag(env.SAVE_OUTPUTS, false),

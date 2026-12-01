@@ -19,7 +19,8 @@ const { convertToSticker } = require('./media/sticker');
 const { extractAudio } = require('./media/audio');
 const { parseWebp } = require('./media/webp');
 const { validateOutputs } = require('./media/validate');
-const { sendSoundSticker } = require('./whatsapp/send');
+const { sendSoundSticker, sendText, CONNECTION_WAIT_MS } = require('./whatsapp/send');
+const { UserError } = require('./errors');
 const { verifyUpload } = require('./whatsapp/verify');
 const { runFfmpeg } = require('./media/ffmpeg');
 const { downloadUrlClip } = require('./media/source-url');
@@ -48,18 +49,23 @@ function clipDuration(probedDuration, declaredSeconds, maxSeconds) {
 /**
  * Downloads the video of `message` into `file` and probes it.
  *
- * @param {any} sock
+ * @param {ReturnType<typeof import("./whatsapp/connection").createConnection>} connection
  * @param {any} message
  * @param {string} file
  */
-async function downloadAndProbe(sock, message, file) {
-    await downloadMessageVideo(sock, message, file);
-    return probeAndLog(file);
+async function downloadAndProbe(connection, message, file) {
+    await downloadMessageVideo(connection, message, file);
+    const info = await probeAndLog(file);
+    if (!info.hasAudio) throw new UserError('Video ini tidak memiliki jalur audio. Kirim video bersuara.');
+    return info;
 }
 
-async function downloadMessageVideo(sock, message, file) {
-    const data = await runStep('download video', () => downloadMediaMessage(message, 'buffer', {},
-        { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }), { retries: 3 });
+async function downloadMessageVideo(connection, message, file) {
+    const data = await runStep('download video', async () => {
+        const sock = await connection.waitForOpen(CONNECTION_WAIT_MS);
+        return downloadMediaMessage(message, 'buffer', {},
+            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage });
+    }, { retries: 3, timeoutMs: 90_000 });
     fs.writeFileSync(file, /** @type {Buffer} */ (data));
 }
 
@@ -85,13 +91,13 @@ function trimVideo(input, output, { start, length }) {
  *
  * @returns {Promise<string>} Path of the clip to convert.
  */
-async function obtainVideo(sock, message, request, dir, maxSeconds) {
+async function obtainVideo(connection, message, request, dir, maxSeconds) {
     if (request.url) {
         const range = request.range ?? { start: 0, length: maxSeconds };
         return runStep('download link', () => downloadUrlClip(request.url, dir, range), { retries: 1 });
     }
     const original = path.join(dir, 'input.mp4');
-    await downloadMessageVideo(sock, message, original);
+    await downloadMessageVideo(connection, message, original);
     if (!request.range) return original;
     const clip = path.join(dir, 'clip.mp4');
     await runStep('trim video', () => trimVideo(original, clip, request.range));
@@ -125,32 +131,25 @@ async function syncAudioToAnimation(video, webp, ogg, requestedDuration, config)
 /**
  * Main command: video -> sticker with sound, sent as a reply to the request.
  *
- * @param {{ sock: any, config: any, react?: (text: string) => void }} context
+ * @param {{ connection: any, config: any, react?: (text: string) => void, signal?: AbortSignal }} context
  * @param {any} message Incoming `WAMessage`.
  * @param {{ video?: any, url?: string, range?: { start: number, length: number } | null }} request
  */
-async function handleStickerCommand({ sock, config, react }, message, request) {
+async function handleStickerCommand({ connection, config, react, signal }, message, request) {
     const startedAt = Date.now();
     const chat = message.key.remoteJid;
-    const channel = request.channel ? await runStep('channel access', () => resolveChannel(sock, config.channelInvite)) : null;
     const work = createWorkDir(config);
     const webp = path.join(work.dir, 'sticker.webp');
     const ogg = path.join(work.dir, 'audio.ogg');
 
     try {
-        const video = await obtainVideo(sock, message, request, work.dir, config.maxSeconds);
+        const video = await obtainVideo(connection, message, request, work.dir, config.maxSeconds);
         const info = await probeAndLog(video);
         if (!info.duration || info.duration < 0.3) {
-            await sock.sendMessage(chat, { text: 'Bagian video yang diminta kosong. Pastikan waktu potong tidak melebihi durasi video.' },
-                { quoted: message });
-            log('OUT', `rejected: empty clip | chat=${chat}`);
-            return false;
+            throw new UserError('Bagian video yang diminta kosong. Pastikan waktu potong tidak melebihi durasi video.');
         }
         if (!info.hasAudio) {
-            await sock.sendMessage(chat, { text: 'Video ini tidak memiliki jalur audio. Kirim video bersuara dengan caption yang sama.' },
-                { quoted: message });
-            log('OUT', `rejected: video without audio | chat=${chat}`);
-            return false;
+            throw new UserError('Video ini tidak memiliki jalur audio. Kirim video bersuara dengan caption yang sama.');
         }
 
         const declared = request.video && !request.range ? request.video.seconds : null;
@@ -165,6 +164,7 @@ async function handleStickerCommand({ sock, config, react }, message, request) {
         const finalDuration = await syncAudioToAnimation(video, webp, ogg, duration, config);
         await validateOutputs(webp, ogg, finalDuration, config.maxStickerBytes);
 
+        signal?.throwIfAborted();
         react?.('📤');
         const sendStartedAt = Date.now();
         const parts = {
@@ -172,13 +172,15 @@ async function handleStickerCommand({ sock, config, react }, message, request) {
             oggPath: ogg,
             seconds: Math.max(1, Math.round(finalDuration))
         };
-        if (channel) {
-            await runStep('publish channel', () => publishChannelSticker(sock, channel.jid, message.key.id, parts));
+        if (request.channel) {
+            const sock = await connection.waitForOpen(CONNECTION_WAIT_MS);
+            const channel = await runStep('channel access', () => resolveChannel(sock, config.channelInvite));
+            await runStep('publish channel', () => publishChannelSticker(sock, channel.jid, message.key.id, parts, signal));
             log('OUT', `sound sticker sent | channel=${channel.jid} | ${finalDuration.toFixed(1)}s`);
             return true;
         }
 
-        const uploaded = await sendSoundSticker(sock, chat, {
+        const uploaded = await sendSoundSticker(connection, chat, {
             ...parts,
             quoted: config.replyToMessage ? message : undefined,
             debug: config.debug
@@ -203,35 +205,30 @@ async function handleStickerCommand({ sock, config, react }, message, request) {
  * the same animation; only the audio encoding changes. Useful to find out which
  * encoding a given phone/client plays.
  *
- * @param {{ sock: any, config: any }} context
+ * @param {{ connection: any, config: any }} context
  * @param {any} message
  * @param {any} videoMessage
  */
-async function handleTestCommand({ sock, config }, message, videoMessage) {
+async function handleTestCommand({ connection, config }, message, videoMessage) {
     const chat = message.key.remoteJid;
     const work = createWorkDir(config);
     const video = path.join(work.dir, 'input.mp4');
     const webp = path.join(work.dir, 'sticker.webp');
     try {
-        const info = await downloadAndProbe(sock, message, video);
-        if (!info.hasAudio) {
-            await sock.sendMessage(chat, { text: 'That video has no audio.' }, { quoted: message });
-            return;
-        }
+        const info = await downloadAndProbe(connection, message, video);
         const duration = clipDuration(info.duration, videoMessage.seconds, config.maxSeconds);
         await convertToSticker(video, webp, duration, { maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames });
         const animation = parseWebp(fs.readFileSync(webp));
         const finalDuration = animation && animation.duration > 0 ? animation.duration : duration;
 
-        await sock.sendMessage(chat, {
-            text: `TEST: ${TEST_VARIANTS.length} numbered stickers, same animation, different audio encoding. Which ones play?`
-        });
+        await sendText(connection, chat,
+            `TEST: ${TEST_VARIANTS.length} numbered stickers, same animation, different audio encoding. Which ones play?`);
         for (const [index, variant] of TEST_VARIANTS.entries()) {
             const ogg = path.join(work.dir, `audio_${index + 1}_${variant.mode}.ogg`);
             await extractAudio(video, ogg, finalDuration, { mode: variant.mode, kbps: config.audioKbps, leadMs: config.audioLeadMs });
             const label = `Variant ${index + 1}: ${variant.label} (${formatKb(fs.statSync(ogg).size)})`;
-            await sock.sendMessage(chat, { text: label });
-            await sendSoundSticker(sock, chat, { webpPath: webp, oggPath: ogg, seconds: Math.max(1, Math.round(finalDuration)), debug: config.debug });
+            await sendText(connection, chat, label);
+            await sendSoundSticker(connection, chat, { webpPath: webp, oggPath: ogg, seconds: Math.max(1, Math.round(finalDuration)), debug: config.debug });
             log('TEST', label);
         }
     } finally {

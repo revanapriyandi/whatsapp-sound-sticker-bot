@@ -30,10 +30,12 @@ antes de usarlo.
 - [Opción B: ejecutar desde el código fuente](#opción-b-ejecutar-desde-el-código-fuente)
   - [Windows](#windows-1)
   - [Linux](#linux-1)
+- [Opción C: Docker](#opción-c-docker)
 - [Vincular tu cuenta de WhatsApp](#vincular-tu-cuenta-de-whatsapp)
 - [Uso](#uso)
 - [Configuración](#configuración)
 - [Cómo se codifican los videos largos](#cómo-se-codifican-los-videos-largos)
+- [Confiabilidad](#confiabilidad)
 - [Estructura del proyecto](#estructura-del-proyecto)
 - [Pruebas](#pruebas)
 - [Compilar el ejecutable y publicar versiones](#compilar-el-ejecutable-y-publicar-versiones)
@@ -66,6 +68,7 @@ antes de usarlo.
 - Inicio de sesión con código QR o con código de vinculación.
 - Privacidad por defecto: los videos recibidos se procesan en una carpeta temporal que se borra al terminar.
 - Ejecutables para Windows y Linux con FFmpeg incluido.
+- Imagen de Docker con restricciones de seguridad para amd64 y arm64, con healthcheck ([Opción C](#opción-c-docker)).
 - Pruebas unitarias y de integración (`node:test`) y CI en Windows y Linux.
 
 ## Aviso legal
@@ -223,6 +226,72 @@ Ajusta `User`, las rutas y la versión de Node (`which node`) a tu equipo.
 
 ---
 
+## Opción C: Docker
+
+Ejecuta el bot en un contenedor con FFmpeg incluido. Sirve para servidores, NAS, Raspberry Pi 4/5 (arm64)
+o cualquier equipo que ya use Docker. En un PC con Windows, el ejecutable (Opción A) es más sencillo.
+
+Requisitos: Docker Engine 24+ con Compose v2 (Docker Desktop en Windows/macOS).
+
+1. Descarga los archivos del proyecto (en realidad solo hace falta `docker-compose.yml`):
+
+   ```bash
+   git clone https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot.git
+   cd whatsapp-sound-sticker-bot
+   cp .env.example .env        # opcional: ajusta COMMAND, MAX_SECONDS, TZ...
+   ```
+
+2. Inícialo y mira los registros para vincular la cuenta:
+
+   ```bash
+   docker compose up -d
+   docker compose logs -f      # escanea el QR y luego Ctrl+C para dejar de mirar (el bot sigue corriendo)
+   ```
+
+   Si el QR es difícil de escanear desde los registros, pon `PAIRING_NUMBER` en `.env` y usa el código de
+   vinculación (ver [Vincular tu cuenta de WhatsApp](#vincular-tu-cuenta-de-whatsapp)).
+
+3. Uso diario:
+
+   ```bash
+   docker compose ps           # STATUS dice "healthy" cuando está conectado
+   docker compose logs -f      # registros en vivo
+   docker compose restart      # después de editar .env
+   docker compose pull && docker compose up -d   # actualizar a la última imagen
+   docker compose down         # detener (la sesión se conserva)
+   ```
+
+La imagen es `ghcr.io/davidramirez206/whatsapp-sound-sticker-bot` (etiquetas `latest`, `1`, `1.2`,
+`1.2.0`). `docker compose up` la descarga, o la construye localmente desde el `Dockerfile` si no está
+disponible. Define `TZ` (por ejemplo `TZ=America/Bogota`) para que la hora de los registros coincida con
+la tuya.
+
+Cómo está configurado el contenedor y por qué:
+
+| Ajuste | Motivo |
+| --- | --- |
+| Volumen `bot-data` montado en `/data` | Guarda la sesión (`/data/whatsapp_session`). Sobrevive a las actualizaciones y a `docker compose down`. `docker compose down -v` **lo borra** y hay que volver a vincular. |
+| Corre con el usuario sin privilegios `node`, `read_only`, `cap_drop: ALL`, `no-new-privileges` | El bot procesa con FFmpeg videos de desconocidos; si un archivo malformado llegara a explotar FFmpeg, el atacante quedaría encerrado en un contenedor que no puede modificarse ni ganar privilegios. |
+| `tmpfs` en `/tmp` | Los videos recibidos y los archivos temporales viven en memoria y desaparecen al detener el contenedor. |
+| `cpus`, `mem_limit`, `pids_limit` | Un video enorme o malicioso no puede tumbar todo el equipo. |
+| `restart: unless-stopped`, `init: true` | Se reinicia tras fallos y reinicios del equipo; las señales llegan a Node, así `docker compose down` cierra la sesión limpiamente. |
+| Healthcheck | El bot escribe su estado de conexión en `HEALTH_FILE`; Docker marca el contenedor como `unhealthy` si el proceso se congela, la sesión se cerró (desvinculada, reemplazada) o lleva más de 15 minutos sin conexión. Esperar el primer escaneo del QR cuenta como sano. |
+| Rotación de registros (3 x 10 MB) | Los registros no pueden llenar el disco. |
+| `container_name` fijo y bloqueo de sesión | Solo **una** instancia puede usar una sesión. No uses `docker compose up --scale` ni corras el ejecutable con una copia de la misma sesión: la segunda instancia se niega a iniciar (`already in use by another instance`). |
+
+Trata el volumen como una contraseña: cualquiera que pueda ejecutar comandos `docker` en ese equipo puede
+leerlo y usar tu cuenta. Para respaldarlo:
+
+```bash
+docker run --rm -v whatsapp-sound-sticker-bot_bot-data:/data -v "$PWD":/backup busybox \
+  tar czf /backup/bot-data.tgz -C /data .
+```
+
+(El nombre del volumen lleva como prefijo el nombre de la carpeta; revísalo con `docker volume ls`.)
+Guarda ese archivo en un lugar privado.
+
+---
+
 ## Vincular tu cuenta de WhatsApp
 
 El bot funciona como un **dispositivo vinculado** más de una cuenta de WhatsApp existente, igual que
@@ -285,6 +354,11 @@ La configuración se hace con variables de entorno. Lo más fácil es un archivo
 | `AUDIO_LEAD_MS` | `100` | Milisegundos que se saltan al inicio del audio para compensar el retraso de WhatsApp al reproducirlo. Súbelo si el sonido va atrasado; bájalo o ponlo en `0` si va adelantado. |
 | `MAX_PARALLEL_JOBS` | `2` | Videos que se convierten a la vez. |
 | `REPLY_TO_MESSAGE` | `1` | Envía el sticker como respuesta al mensaje que lo pidió. |
+| `NOTIFY_ERRORS` | `1` | Responde con un texto corto cuando no se puede hacer el sticker (los problemas del propio video siempre se explican). |
+| `CATCH_UP_ON_START` | `0` | Al iniciar, el bot solo escucha los mensajes nuevos. `1` también procesa los comandos enviados mientras no estaba corriendo. |
+| `MAX_MESSAGE_AGE_SECONDS` | `600` | Los comandos perdidos durante una reconexión se procesan si son más recientes que esto; los más viejos quedan en el log y se pide reenviarlos en el chat. |
+| `JOB_TIMEOUT_SECONDS` | `300` | Un trabajo que tarde más que esto se abandona y se informa, para que no bloquee la cola. |
+| `FFMPEG_TIMEOUT_SECONDS` | `180` | Cualquier proceso de FFmpeg/FFprobe que tarde más que esto se termina a la fuerza. |
 | `SESSION_DIR` | `whatsapp_session` | Carpeta con las credenciales de WhatsApp. |
 | `PAIRING_NUMBER` | *(vacío)* | Número (dígitos, con código de país) para iniciar sesión con código de vinculación en vez de QR. |
 | `SAVE_OUTPUTS` | `0` | `1` guarda cada video recibido y los archivos generados en `OUTPUTS_DIR`. Desactivado por privacidad. |
@@ -294,6 +368,8 @@ La configuración se hace con variables de entorno. Lo más fácil es un archivo
 | `TEST_COMMAND` | `!t` | (Solo en debug) Envía 5 stickers con distintas codificaciones de audio para comparar cuáles suenan. |
 | `VERIFY_UPLOAD` | igual que `DEBUG` | Vuelve a descargar cada subida y comprueba hash y reproducción. |
 | `FFMPEG_PATH`, `FFPROBE_PATH` | *(automático)* | Binarios de FFmpeg personalizados. Por defecto se buscan junto al ejecutable y luego en el `PATH`. |
+| `SESSION_LOCK` | `1` | No inicia si otra instancia está usando la misma `SESSION_DIR` (se desconectarían entre sí). Mientras corre mantiene un archivo `<sesión>.lock` junto a la carpeta. |
+| `HEALTH_FILE` | *(vacío; Docker lo define)* | Archivo donde se escribe el estado de conexión cada 15 s para los healthchecks (`scripts/healthcheck.js`). |
 
 Ejemplos:
 
@@ -352,6 +428,43 @@ detalle y movimiento de 20 s o más simplemente no admiten más de ~5 fps en 500
 
 ---
 
+## Confiabilidad
+
+El bot está pensado para correr días sin supervisión, así que nunca falla en silencio:
+
+- **Todo comando tiene un resultado.** Se procesa, o el chat recibe una explicación corta de por qué no
+  (sin audio, video ilegible, tardó demasiado, problema de conexión), o queda en el log como `[SKIP]`
+  porque es más viejo que `MAX_MESSAGE_AGE_SECONDS` y se pide en el chat que lo envíen de nuevo.
+- **Arranca limpio, pero no pierde comandos en una caída.** Al iniciar, el bot solo escucha lo que llega
+  desde ese momento; los comandos enviados mientras no estaba corriendo se ignoran (quedan como `[SKIP]` en
+  el log, sin respuesta en el chat), salvo con `CATCH_UP_ON_START=1`. Si la conexión se cae mientras está
+  corriendo, WhatsApp entrega los comandos perdidos al reconectar y se procesan si son recientes (10 minutos
+  por defecto).
+- **Logs sin ruido.** Los videos de otras personas sin el comando no se registran; un video cuyo texto parece
+  un comando mal escrito (`! a`, `¡a`, `!A.`) sí, para que el error se note. Con `DEBUG=1` se registran todos.
+- **La conexión siempre vuelve.** Caídas, suspensión del equipo y cambios de red activan la reconexión con
+  espera exponencial (hasta 60 s entre intentos), sin límite de intentos. Un watchdog reinicia la conexión
+  si alguna vez queda caída sin nada pendiente. Solo se detiene cuando reintentar no sirve (sesión cerrada,
+  la misma sesión abierta en otra instancia, cuenta bloqueada) y el log dice qué hacer.
+- **Nada puede colgar el bot.** Descargas, subidas y envíos tienen límite de tiempo y reintentos, y siempre
+  usan la conexión actual; los procesos de FFmpeg se terminan después de `FFMPEG_TIMEOUT_SECONDS`; un
+  trabajo completo se abandona después de `JOB_TIMEOUT_SECONDS` y libera su lugar en la cola.
+- **Los reenvíos siguen funcionando.** Cuando un celular no puede descifrar el sticker, WhatsApp le pide al
+  bot que lo envíe otra vez; los mensajes recientes y su audio se guardan una hora, incluso entre
+  reconexiones, así que el sticker reenviado sigue teniendo sonido.
+- **Los errores quedan contenidos.** Un mensaje dañado, un trabajo que falla o una excepción inesperada se
+  registran con su causa y el bot sigue atendiendo los siguientes. Ctrl+C o detener el servicio cierra la
+  sesión de forma limpia.
+- **Una instancia por sesión.** Una segunda copia del bot apuntando a la misma sesión se niega a iniciar en
+  vez de pelearle la conexión a la primera. Un bloqueo que quede tras un fallo expira en un minuto.
+- **Los supervisores pueden ver su estado.** Con `HEALTH_FILE` definido (la imagen de Docker lo hace) el
+  estado de conexión se escribe cada 15 s, y `scripts/healthcheck.js` lo traduce a sano / no sano.
+- El bot no marca la cuenta como "en línea", así tu celular sigue recibiendo notificaciones.
+
+Estos comportamientos están cubiertos por pruebas en `test/unit/` (`connection`, `bot`, `session-lock` y `health`).
+
+---
+
 ## Estructura del proyecto
 
 ```text
@@ -359,12 +472,16 @@ index.js                      Punto de entrada (manejo de errores fatales)
 src/
 ├── main.js                   Arranque: configuración, chequeo de FFmpeg, parches del protocolo
 ├── config.js                 Lectura de variables de entorno / .env
-├── bot.js                    Conexión a WhatsApp, login, reconexión y enrutamiento de mensajes
+├── bot.js                    Enrutamiento de mensajes y ejecución de trabajos (todo comando tiene resultado)
 ├── handlers.js               Comando de sticker y comando de prueba (debug)
+├── errors.js                 Errores para el usuario y explicaciones en el chat
 ├── queue.js                  Cola de trabajos con límite de concurrencia
-├── retry.js                  Pasos cronometrados con reintentos ante errores de red
+├── retry.js                  Pasos cronometrados con límites de tiempo y reintentos
+├── ttl-cache.js              Caché acotada con expiración
 ├── workdir.js                Carpetas de trabajo temporales / guardadas
 ├── logger.js                 Registro en consola (oculta los volcados de sesiones Signal)
+├── health.js                 Escritura y evaluación del archivo de salud
+├── session-lock.js           Una instancia por carpeta de sesión
 ├── protobuf.js               Lector de protobuf sin esquema
 ├── sticker-audio-patch.js    Agrega el audio (campo 26) a los stickers salientes
 ├── media/
@@ -375,12 +492,15 @@ src/
 │   ├── webp.js               Lector del contenedor WebP
 │   └── validate.js           Validación antes de enviar
 └── whatsapp/
+    ├── connection.js         Conexión resiliente: login, reconexión con espera, watchdog
     ├── send.js               Subida y envío del sticker con sonido
     ├── verify.js             Verificación opcional volviendo a descargar
     └── inspect.js            Debug: análisis de stickers con sonido entrantes
 scripts/
 ├── bundle.js                 Empaquetado con esbuild → dist/bot.cjs
-└── build-sea.js              Ejecutable único de Node → dist/sound-sticker-bot(.exe)
+├── build-sea.js              Ejecutable único de Node → dist/sound-sticker-bot(.exe)
+└── healthcheck.js            Healthcheck de Docker
+Dockerfile, docker-compose.yml, .dockerignore   Imagen del contenedor y servicio con restricciones de seguridad
 test/
 ├── unit/                     Pruebas de lógica pura
 └── integration/              Pruebas con FFmpeg real (se omiten si no está instalado)
@@ -420,6 +540,11 @@ El workflow ejecuta las pruebas, compila los ejecutables en Windows y Linux, agr
 [builds LGPL de FFmpeg de BtbN](https://github.com/BtbN/FFmpeg-Builds), comprueba que incluyan los
 codificadores necesarios y publica los archivos junto con `SHA256SUMS.txt` en la página de la versión.
 
+La misma etiqueta activa `.github/workflows/docker.yml`, que construye la imagen para amd64 y arm64 y la
+publica en GitHub Container Registry. CI también construye la imagen en cada push, ejecuta las pruebas de
+medios con su FFmpeg y comprueba que arranca con un usuario sin privilegios y el sistema de archivos de solo
+lectura.
+
 ## Solución de problemas
 
 | Problema | Solución |
@@ -428,7 +553,10 @@ codificadores necesarios y publica los archivos junto con `SHA256SUMS.txt` en la
 | `Your FFmpeg build lacks the encoder(s)` | Tu FFmpeg es un build mínimo. Instala uno completo (`Gyan.FFmpeg` en Windows, RPM Fusion en Fedora). |
 | El QR no se puede leer | Agranda la terminal o usa Windows Terminal, o inicia sesión con `PAIRING_NUMBER`. |
 | `logged out` | El dispositivo se desvinculó desde el celular. Borra `whatsapp_session/` y vuelve a vincular. |
-| No pasa nada al enviar `!a` | El texto debe ser exactamente `!a` y el mensaje debe ser un video (no un GIF). Busca `[IN]` en la consola. Se ignoran los mensajes de más de 2 minutos. |
+| No pasa nada al enviar `!a` | El texto debe empezar con `!a` (`!a` o `!a cualquier texto`) y el mensaje debe ser un video (no un GIF). Busca en la consola `[IN]` (recibido), `[SKIP]` (enviado antes de iniciar el bot, o muy viejo) o `[ERR]` (falló, con la causa). Los comandos enviados con el bot apagado se ignoran a propósito; envíalos de nuevo. Si no aparece ninguna línea, busca `[CONNECTION]`: el bot puede estar reconectando. |
+| `closed: this session was opened somewhere else` | El bot está corriendo dos veces con la misma carpeta `whatsapp_session/`. Cierra la otra. |
+| `already in use by another instance` | Otro bot (ejecutable, `npm start` o contenedor) está usando esa sesión. Ciérralo. Si no hay ninguno corriendo (por ejemplo tras un fallo), espera un minuto y vuelve a iniciar. |
+| Docker muestra `unhealthy` | Ejecuta `docker compose logs --tail 50`: ahí está el motivo (desvinculado, sesión reemplazada, caída larga). `docker exec sound-sticker-bot node /app/scripts/healthcheck.js` muestra el veredicto actual. |
 | `fetch failed` / `ETIMEDOUT` | Problema de red con los servidores de medios de WhatsApp. El bot reintenta solo; revisa tu conexión o firewall. |
 | El sticker llega sin sonido | La versión de WhatsApp de quien lo recibe quizá no soporta stickers con sonido (actualízala). Con `DEBUG=1`, usa `!t` para comparar codificaciones de audio. |
 | El sonido va desfasado | Ajusta `AUDIO_LEAD_MS` (por ejemplo `0`, `100`, `200`). |

@@ -175,7 +175,7 @@ test('a stale WhatsApp media hostname falls back to the default CDN using the sa
     assert.deepEqual(hosts, ['unreachable.whatsapp.net', 'mmg.whatsapp.net']);
 });
 
-test('publication targets the configured invite only when Airi is a channel admin', async () => {
+test('publication targets the configured invite only when the bot is a channel admin', async () => {
     const metadata = role => async (type, key) => {
         if (type === 'invite') {
             assert.equal(key, invite);
@@ -185,11 +185,11 @@ test('publication targets the configured invite only when Airi is a channel admi
         assert.equal(key, '55@newsletter');
         return {
             id: '55@newsletter',
-            thread_metadata: { name: { text: 'Sticker Sound' } },
+            thread_metadata: { name: { text: 'Test Channel' } },
             viewer_metadata: { role }
         };
     };
     assert.deepEqual(await resolveChannel({ newsletterMetadata: metadata('ADMIN') }, invite),
-        { jid: '55@newsletter', name: 'Sticker Sound' });
+        { jid: '55@newsletter', name: 'Test Channel' });
     await assert.rejects(resolveChannel({ newsletterMetadata: metadata('SUBSCRIBER') }, invite), /akses admin/);
 });

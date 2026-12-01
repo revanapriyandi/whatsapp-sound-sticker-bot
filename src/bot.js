@@ -1,52 +1,68 @@
 'use strict';
 
 /**
- * WhatsApp connection and message routing.
+ * Message routing and job execution.
  *
- * The bot logs in as a linked device of a normal WhatsApp account (the same
- * mechanism as WhatsApp Web), keeps its credentials in `SESSION_DIR`, reconnects
- * automatically and dispatches commands to the handlers through a bounded queue.
+ * Every command that reaches the bot ends in exactly one visible outcome:
+ *
+ * - processed: the sticker is sent;
+ * - failed: the reason is logged and a short explanation is sent to the chat;
+ * - skipped: the command was older than `MAX_MESSAGE_AGE_SECONDS` (for example it
+ *   was sent during a long connection outage); this is logged and the chat is
+ *   asked to send it again.
+ *
+ * Commands sent while the bot was not running at all are not processed when it
+ * starts: the bot listens to what arrives from that moment on. WhatsApp delivers
+ * those queued messages with the upsert type `append` on the first connection;
+ * they are logged and dropped (`CATCH_UP_ON_START=1` processes them instead).
+ * Commands queued during a reconnection while the bot was running are processed.
+ *
+ * Nothing is dropped silently, and one broken message or job can never stop
+ * the bot from handling the next ones.
  */
 
-const pino = require('pino');
-const qrcode = require('qrcode-terminal');
-const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    fetchLatestBaileysVersion,
-    normalizeMessageContent,
-    DisconnectReason
-} = require('@whiskeysockets/baileys');
 const { log, formatKb } = require('./logger');
-const { describeError } = require('./retry');
+const { describeError, withTimeout } = require('./retry');
 const { createQueue } = require('./queue');
+const { UserError, userMessageFor } = require('./errors');
 const { handleStickerCommand, handleTestCommand } = require('./handlers');
 const { analyzeIncomingSticker } = require('./whatsapp/inspect');
+const { createConnection } = require('./whatsapp/connection');
+const { CONNECTION_WAIT_MS, sendText } = require('./whatsapp/send');
 const { parseVideoUrl, parseTimeRange, formatTimestamp } = require('./media/source-url');
 const { attachGroupHistoryPilot } = require('./whatsapp/group-history-pilot');
 const { hasGroupHistoryRelay } = require('./whatsapp/group-history-sdk');
 const { isChannelPublisher, repostChannelSticker, resolveChannel } = require('./whatsapp/channel');
 
 /** How many processed message ids are remembered to ignore duplicates. */
-const SEEN_IDS_LIMIT = 500;
+const SEEN_IDS_LIMIT = 1000;
+
+/** Messages that wrap the real content and are unwrapped to find the video. */
+const CONTENT_WRAPPERS = Object.freeze(['ephemeralMessage', 'documentWithCaptionMessage', 'associatedChildMessage']);
+const MAX_WRAPPER_DEPTH = 5;
 
 /**
- * Returns the video payload of a message, whether it was sent as a regular
- * video or as a document with a caption.
+ * Returns the video payload of a message. WhatsApp wraps the real content in
+ * other messages in common situations: chats with disappearing messages
+ * (`ephemeralMessage`), albums (`associatedChildMessage`) and videos sent as
+ * documents (`documentWithCaptionMessage`); those are unwrapped here.
  *
  * @param {any} content `message.message`
  */
-function videoOf(content) {
-    return content.videoMessage || content.documentWithCaptionMessage?.message?.videoMessage || null;
+function findContent(content, field) {
+    let current = content;
+    for (let depth = 0; current && depth <= MAX_WRAPPER_DEPTH; depth++) {
+        if (current[field]) return current[field];
+        const wrapper = CONTENT_WRAPPERS.map((key) => current[key]).find(Boolean);
+        current = wrapper && wrapper.message;
+    }
+    return null;
 }
 
-/**
- * Decides whether a message is a bot command. Pure function.
- *
- * @param {any} message Incoming `WAMessage`.
- * @param {{ command: string, testCommand: string, debug: boolean }} config
- * @returns {{ kind: 'sticker' | 'test', video: any } | { kind: 'help' } | null}
- */
+function videoOf(content) {
+    return findContent(content, 'videoMessage');
+}
+
 function parseCommand(message, config) {
     if (!message || !message.message) return null;
     const video = videoOf(message.message);
@@ -58,7 +74,7 @@ function parseCommand(message, config) {
     const usageCommand = channel ? '!saluran' : config.command;
     const channelRequest = channel ? { channel: true } : {};
 
-    if (video && config.debug && name === config.testCommand && args.length === 0) return { kind: 'test', video };
+    if (video && config.debug && name === config.testCommand) return { kind: 'test', video };
     if (channelEnabled && !video && args.length === 0 && (channel || name === '!stopsaluran')) {
         return { kind: 'channel-mode', channel: true, enabled: channel };
     }
@@ -96,15 +112,66 @@ function createChannelMode() {
 }
 
 /**
- * Whether a message is recent. On reconnection WhatsApp replays history; old
- * commands must not be processed again.
+ * Seconds since the message was sent, or `null` when it carries no usable
+ * timestamp. Accepts numbers and protobuf `Long` values.
  *
  * @param {any} message
- * @param {number} maxAgeSeconds
  * @param {number} [nowMs]
+ * @returns {number | null}
  */
-function isFresh(message, maxAgeSeconds, nowMs = Date.now()) {
-    return nowMs / 1000 - Number(message.messageTimestamp || 0) <= maxAgeSeconds;
+function messageAgeSeconds(message, nowMs = Date.now()) {
+    const raw = message && message.messageTimestamp;
+    const seconds = raw && typeof raw === 'object' && typeof raw.toNumber === 'function' ? raw.toNumber() : Number(raw);
+    if (!Number.isFinite(seconds) || seconds <= 0) return null;
+    return nowMs / 1000 - seconds;
+}
+
+/**
+ * Whether a caption looks like a mistyped command (`! a`, `¡a`, `!A.`, `hola !a`),
+ * so it is worth logging why the video was ignored. Pure function.
+ *
+ * @param {string | null | undefined} caption
+ * @param {string} command
+ * @returns {boolean}
+ */
+function looksLikeCommandAttempt(caption, command) {
+    if (!caption) return false;
+    const compact = caption.toLowerCase().replace(/¡/g, '!').replace(/\s+/g, '');
+    return compact.includes(command);
+}
+
+/**
+ * @typedef {{ action: 'ignore' }
+ *   | { action: 'before-start', command: { kind: string, video: any } }
+ *   | { action: 'skip', command: { kind: string, video: any }, ageSeconds: number }
+ *   | { action: 'process', command: { kind: 'sticker' | 'test', video: any } }} Classification
+ */
+
+/**
+ * Classifies an incoming message. Pure function.
+ *
+ * Messages without a usable timestamp, or dated in the future because of clock
+ * differences, are processed: answering late is better than staying silent.
+ *
+ * @param {any} message
+ * @param {{ command: string, testCommand: string, debug: boolean, maxMessageAgeSeconds: number, catchUpOnStart?: boolean }} config
+ * @param {object} [delivery]
+ * @param {string} [delivery.upsertType] `notify` for live messages, `append` for queued ones.
+ * @param {boolean} [delivery.firstSession] Whether it arrived on the first connection after start-up.
+ * @param {number} [delivery.nowMs]
+ * @returns {Classification}
+ */
+function classifyMessage(message, config, { upsertType = 'notify', firstSession = false, nowMs = Date.now() } = {}) {
+    const command = parseCommand(message, config);
+    if (!command) return { action: 'ignore' };
+    return classifyCommand(message, command, config, { upsertType, firstSession, nowMs });
+}
+
+function classifyCommand(message, command, config, { upsertType, firstSession, nowMs = Date.now() }) {
+    if (upsertType === 'append' && firstSession && !config.catchUpOnStart) return { action: 'before-start', command };
+    const ageSeconds = messageAgeSeconds(message, nowMs);
+    if (ageSeconds !== null && ageSeconds > config.maxMessageAgeSeconds) return { action: 'skip', command, ageSeconds };
+    return { action: 'process', command };
 }
 
 /**
@@ -125,6 +192,70 @@ function createSeenSet(limit) {
     };
 }
 
+/** @param {number} seconds */
+const formatAge = (seconds) => (seconds >= 120 ? `${Math.round(seconds / 60)} min` : `${Math.round(seconds)}s`);
+
+/**
+ * Sends `text` to the chat of `message`; failures are logged, never thrown.
+ *
+ * @param {(connection: any, chat: string, text: string, quoted?: any) => Promise<any>} reply
+ */
+async function tellChat(reply, connection, message, text) {
+    try {
+        await reply(connection, message.key.remoteJid, text, message);
+    } catch (error) {
+        log('ERR', `could not send a message to ${message.key.remoteJid}: ${describeError(error)}`);
+    }
+}
+
+/**
+ * Runs one command handler with a time limit and turns any failure into a log
+ * line and, when allowed, a reply. Never throws.
+ *
+ * @param {object} context
+ * @param {any} context.connection
+ * @param {ReturnType<typeof import('./config').loadConfig>} context.config
+ * @param {(connection: any, chat: string, text: string, quoted?: any) => Promise<any>} [context.reply]
+ * @param {(context: any, message: any, video: any) => Promise<void>} handler
+ * @param {any} message
+ * @param {{ kind: string, video: any }} command
+ * @returns {Promise<'done' | 'rejected' | 'failed'>}
+ */
+async function runJob({ connection, config, reply = sendText, react }, handler, message, command) {
+    const id = message.key.id;
+    const controller = new AbortController();
+    try {
+        const request = command.kind === 'test' ? command.video : command;
+        const result = await withTimeout(
+            Promise.resolve().then(() => handler({ connection, config, react, signal: controller.signal }, message, request)),
+            config.jobTimeoutMs, `${command.kind} job ${id}`);
+        if (result === null) return 'cancelled';
+        if (command.channel && command.kind === 'sticker') {
+            await tellChat(reply, connection, message, 'WhatsApp mengonfirmasi pengiriman stiker ke saluran.');
+        }
+        return 'done';
+    } catch (error) {
+        if (error instanceof UserError) {
+            log('OUT', `rejected ${id}: ${error.message}`);
+            await tellChat(reply, connection, message, error.message);
+            return 'rejected';
+        }
+        controller.abort();
+        log('ERR', `failed processing ${id} at step "${error?.step || '?'}": ${describeError(error)}` +
+            (error?.stack ? `\n${error.stack}` : ''));
+        if (config.notifyErrors) {
+            const text = {
+                'channel access': 'Bot belum bisa memverifikasi akses admin ke saluran.',
+                'publish channel': 'Pengiriman ke saluran belum terkonfirmasi. Periksa saluran sebelum mencoba lagi.',
+                'repost channel': 'Stiker belum terkonfirmasi di saluran. Periksa saluran sebelum mencoba lagi.',
+                'download link': 'Video dari link gagal diambil. Pastikan videonya publik dan waktu potongnya valid.'
+            }[error?.step] ?? userMessageFor(error);
+            await tellChat(reply, connection, message, text);
+        }
+        return 'failed';
+    }
+}
+
 function helpText({ command, maxSeconds }, error) {
     return [
         ...(error ? [`⚠️ ${error}`, ''] : []),
@@ -137,63 +268,10 @@ function helpText({ command, maxSeconds }, error) {
     ].join('\n');
 }
 
-async function replyText(sock, message, text) {
-    try {
-        await sock.sendMessage(message.key.remoteJid, { text }, { quoted: message });
-    } catch (error) {
-        log('ERR', `could not send a text reply: ${describeError(error)}`);
-    }
-}
-
-function stickerFailureMessage(step) {
-    if (step === 'channel access') return 'Airi belum bisa memverifikasi akses admin ke Sticker Sound.';
-    if (step === 'publish channel') return 'Pengiriman ke Sticker Sound belum terkonfirmasi. Periksa saluran sebelum mencoba lagi.';
-    if (step === 'repost channel') return 'Stiker belum terkonfirmasi di Sticker Sound. Jika stiker belum muncul, kirim ulang dari WhatsApp.';
-    if (step === 'download video') return 'Video gagal diunduh. Coba kirim ulang videonya.';
-    if (step === 'download link') {
-        return 'Video dari link gagal diambil. Pastikan videonya publik dan waktu potongnya tidak melebihi durasi video.';
-    }
-    if (step === 'probe video' || step === 'trim video' || step === 'convert (ffmpeg)') {
-        return 'Bot gagal mengonversi video ini. Coba kirim video MP4 bersuara yang lebih pendek.';
-    }
-    if (step === 'upload audio' || step === 'upload sticker' || step === 'send message') {
-        return 'Stiker sudah dibuat, tetapi gagal dikirim. Coba kirim ulang videonya sebentar lagi.';
-    }
-    return 'Bot gagal membuat stiker. Coba kirim ulang video bersuara dengan caption yang sama.';
-}
-
-function enqueueStickerCommand({ sock, config, queue, parallelJobs = config.maxParallelJobs }, message, request, handle = handleStickerCommand) {
-    const { key } = message;
-    // Keep reactions in order without making conversion wait on the network.
-    let reactions = Promise.resolve();
-    const react = (text) => {
-        reactions = reactions.then(async () => {
-            await sock.sendMessage(key.remoteJid, { react: { text, key } });
-            log('STATUS', `reaction sent ${text}`);
-        }).catch((error) => log('ERR', `could not send reaction ${text}: ${describeError(error)}`));
-    };
-
-    if (queue.active >= parallelJobs) react('⏳');
-    return queue.run(async () => {
-        react('⚙️');
-        try {
-            const sent = await handle({ sock, config, react }, message, request);
-            react(sent === null ? '⏹️' : sent ? '✅' : '❌');
-            if (sent && request.channel && !request.repost) {
-                await replyText(sock, message, 'WhatsApp mengonfirmasi pengiriman stiker ke Sticker Sound.');
-            }
-        } catch (error) {
-            const step = error?.step;
-            log('ERR', `failed processing ${key.id} at step "${step || '?'}": ` +
-                `${describeError(error)}\n${error?.stack || ''}`);
-            react('❌');
-            void replyText(sock, message, stickerFailureMessage(step));
-        }
-    });
-}
-
-async function handleChannelRepost({ sock, config, react }, message, { sticker, isCurrent }) {
+async function handleChannelRepost({ connection, config, react, signal }, message, { sticker, isCurrent: sessionActive }) {
+    const isCurrent = () => !signal.aborted && sessionActive();
     if (!isCurrent()) return null;
+    const sock = await connection.waitForOpen(CONNECTION_WAIT_MS);
     let channel;
     try {
         channel = await resolveChannel(sock, config.channelInvite);
@@ -203,9 +281,9 @@ async function handleChannelRepost({ sock, config, react }, message, { sticker, 
     try {
         if (!isCurrent()) return null;
         const sent = await repostChannelSticker(sock, channel.jid, message.key.id, sticker,
-            { isCurrent, onPublish: () => react('📤') });
+            { isCurrent, onPublish: () => react?.('📤') });
         if (!sent) return null;
-        log('OUT', 'existing sticker acknowledged for Sticker Sound');
+        log('OUT', 'existing sticker acknowledged for the configured channel');
         return true;
     } catch (error) {
         if (!isCurrent()) return null;
@@ -215,154 +293,198 @@ async function handleChannelRepost({ sock, config, react }, message, { sticker, 
 }
 
 /**
- * Connects to WhatsApp and starts handling messages.
+ * Wires the connection, the queue and the handlers together.
  *
  * @param {ReturnType<typeof import('./config').loadConfig>} config
+ * @param {object} [dependencies] Injectable for tests.
+ * @param {typeof createConnection} [dependencies.connectionFactory]
+ * @param {{ sticker: Function, test: Function }} [dependencies.handlers]
+ * @param {typeof sendText} [dependencies.reply]
  */
-async function startBot(config) {
+function createBot(config, {
+    connectionFactory = createConnection,
+    handlers = { sticker: handleStickerCommand, test: handleTestCommand },
+    reply = sendText,
+    repost = handleChannelRepost
+} = {}) {
     const queue = createQueue(config.maxParallelJobs, {
         onQueued: (pending) => log('QUEUE', `waiting (${pending} pending)`)
     });
     const seen = createSeenSet(SEEN_IDS_LIMIT);
     const channelMode = createChannelMode();
     const channelQueue = createQueue(1);
+    let incoming = Promise.resolve();
+    const jobs = new Set();
+    function track(job) {
+        jobs.add(job);
+        void job.then(() => jobs.delete(job), () => jobs.delete(job));
+    }
 
-    const connect = async () => {
-        const { state, saveCreds } = await useMultiFileAuthState(config.sessionDir);
-        const { version } = await fetchLatestBaileysVersion();
-        const sock = makeWASocket({
-            version,
-            auth: state,
-            logger: pino({ level: 'silent' }),
-            browser: ['Ubuntu', 'Chrome', '20.0.04']
-        });
-        let pairingRequested = false;
-        let historyPilotStarted = false;
-        let channelChecked = false;
+    /**
+     * Logs live videos whose caption looks like a mistyped command, so the
+     * mistake is visible instead of looking like a deaf bot. With `DEBUG=1`
+     * every ignored video is logged.
+     *
+     * @param {any} message
+     * @param {{ upsertType: string, firstSession: boolean }} delivery
+     */
+    function logIgnoredVideo(message, delivery) {
+        const video = videoOf(message.message);
+        if (!video || delivery.upsertType === 'append') return;
+        if (!config.debug && !looksLikeCommandAttempt(video.caption, config.command)) return;
+        log('IN', `video ignored: its caption is not ${config.command} | chat=${message.key.remoteJid}`);
+    }
 
-        sock.ev.on('creds.update', saveCreds);
+    /**
+     * Handles one incoming message. Errors stay inside this message.
+     *
+     * @param {any} message
+     * @param {any} sock Socket that delivered it (used by debug tooling only).
+     * @param {{ upsertType: string, firstSession: boolean }} delivery
+     */
+    async function handleMessage(message, sock, delivery) {
+        if (!message?.message || !message.key?.id || !message.key.remoteJid) return;
 
-        sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-            if (qr && config.pairingNumber && !pairingRequested) {
-                pairingRequested = true;
-                try {
-                    const code = await sock.requestPairingCode(config.pairingNumber);
-                    log('LOGIN', `Pairing code: ${code}`);
-                    log('LOGIN', 'WhatsApp > Linked devices > Link a device > Link with phone number instead, then type the code.');
-                } catch (error) {
-                    log('ERR', `could not request a pairing code: ${describeError(error)}`);
-                }
-            } else if (qr && !config.pairingNumber) {
-                console.clear();
-                console.log('Scan this QR code with WhatsApp (Settings > Linked devices > Link a device):');
-                qrcode.generate(qr, { small: true });
+        const sticker = findContent(message.message, 'stickerMessage');
+        if (config.debug && sticker && sticker.fileSha256 && sock) {
+            analyzeIncomingSticker(sock, message, sticker)
+                .catch((error) => log('ERR', `analysing incoming sticker: ${describeError(error)}`));
+        }
+
+        let command = parseCommand(message, config);
+        const isCurrent = channelMode.capture();
+        if (!command && isCurrent && sticker) {
+            command = { kind: 'channel-sticker', channel: true, sticker, isCurrent };
+        }
+        if (!command) {
+            logIgnoredVideo(message, delivery);
+            return;
+        }
+        if (command.channel) {
+            if (delivery.upsertType !== 'notify') return;
+            if (!await isChannelPublisher(sock, message.key, config.channelPublisherJid)) return;
+        }
+        if (!seen.add(message.key.id)) return;
+        const result = classifyCommand(message, command, config, delivery);
+
+        if (result.action === 'before-start') {
+            log('SKIP', `${result.command.kind} command ${message.key.id} was sent before the bot started; ignored`);
+            return;
+        }
+
+        const sender = message.key.fromMe ? 'me' : (message.key.participant || message.key.remoteJid);
+        if (result.action === 'skip') {
+            log('SKIP', `${result.command.kind} command ${message.key.id} from ${sender} ignored: sent ` +
+                `${formatAge(result.ageSeconds)} ago (limit ${formatAge(config.maxMessageAgeSeconds)})`);
+            if (config.notifyErrors) {
+                track(tellChat(reply, connection, message,
+                    'I was offline when you sent this video. Please send it again.').then(() => 'skipped'));
             }
+            return;
+        }
 
-            if (connection === 'close') {
-                const status = lastDisconnect?.error?.output?.statusCode;
-                log('CONNECTION', `closed (code ${status})`);
-                if (status === DisconnectReason.loggedOut) {
-                    log('CONNECTION', `logged out. Delete the "${config.sessionDir}" folder and start again to link a new session.`);
-                    return;
+        if (command.kind === 'help') {
+            const helpConfig = command.channel ? { ...config, command: '!saluran' } : config;
+            track(tellChat(reply, connection, message, helpText(helpConfig, command.error)));
+            return;
+        }
+        if (command.kind === 'channel-mode') {
+            channelMode.setEnabled(command.enabled);
+            const response = command.enabled
+                ? 'Mode kirim ke saluran aktif. Kirim stiker untuk dipublikasikan. Ketik !stopsaluran untuk berhenti.'
+                : 'Mode kirim ke saluran berhenti. Stiker yang belum mulai dipublikasikan dibatalkan.';
+            track(tellChat(reply, connection, message, response));
+            return;
+        }
+
+        const { video } = command;
+        const range = command.range ? ` | range=${formatTimestamp(command.range.start)}+${command.range.length}s` : '';
+        const source = video ? `video=${video.seconds ?? '?'}s ${formatKb(Number(video.fileLength || 0))} ${video.width ?? '?'}x${video.height ?? '?'}`
+            : command.url ? `link=${new URL(command.url).hostname}` : 'existing sticker';
+        log('IN', `${command.kind} command | chat=${message.key.remoteJid} | from=${sender} | ${source}${range}`);
+
+        const reposting = command.kind === 'channel-sticker';
+        const jobQueue = reposting ? channelQueue : queue;
+        const handler = reposting ? repost : command.kind === 'test' ? handlers.test : handlers.sticker;
+        let reactions = Promise.resolve();
+        const react = command.kind === 'test' || !connection.waitForOpen ? undefined : text => {
+            reactions = reactions.then(async () => {
+                const live = await connection.waitForOpen(CONNECTION_WAIT_MS);
+                await live.sendMessage(message.key.remoteJid, { react: { text, key: message.key } });
+            }).catch(error => log('ERR', `could not send reaction ${text}: ${describeError(error)}`));
+        };
+        if (jobQueue.active >= (reposting ? 1 : config.maxParallelJobs)) react?.('⏳');
+        track(jobQueue.run(async () => {
+            react?.('⚙️');
+            const outcome = await runJob({ connection, config, reply, react }, handler, message, command);
+            react?.(outcome === 'done' ? '✅' : outcome === 'cancelled' ? '⏹️' : '❌');
+            return outcome;
+        }));
+    }
+
+    const connection = connectionFactory({
+        config,
+        onOpen: sock => {
+            if (config.channelInvite && config.channelPublisherJid) {
+                void resolveChannel(sock, config.channelInvite).then(({ name }) => {
+                    log('CHANNEL', `admin access verified for ${name}`);
+                }).catch(error => {
+                    const status = error?.output?.statusCode;
+                    log('CHANNEL', `could not verify admin access${status ? ` (status ${status})` : ''}`);
+                });
+            }
+            if (config.groupHistoryPilot) {
+                if (hasGroupHistoryRelay()) {
+                    void attachGroupHistoryPilot(sock).catch(() => log('HISTORY-PILOT', 'could not initialize group trigger'));
+                } else {
+                    log('HISTORY-PILOT', 'Baileys history relay patch is missing');
                 }
-                log('CONNECTION', 'reconnecting...');
-                connect().catch((error) => log('ERR', `reconnection failed: ${describeError(error)}`));
-            } else if (connection === 'open') {
-                log('CONNECTION', `linked. Send a video with the caption ${config.command} to get a sticker with sound.`);
-                log('CONFIG', `max ${config.maxSeconds}s | max frames ${config.maxFrames} | audio ${config.audioKbps} kbps | ` +
-                    `audio lead ${config.audioLeadMs}ms | reply ${config.replyToMessage ? 'yes' : 'no'} | ` +
-                    `save files ${config.saveOutputs ? `yes (${config.outputsDir})` : 'no'} | debug ${config.debug ? 'yes' : 'no'}`);
-                if (config.debug) log('CONFIG', `debug: ${config.testCommand} sends audio test variants; incoming sound stickers are analysed.`);
-                if (!channelChecked && config.channelInvite && config.channelPublisherJid) {
-                    channelChecked = true;
-                    void resolveChannel(sock, config.channelInvite).then(({ name }) => {
-                        log('CHANNEL', `admin access verified for ${name}`);
-                    }).catch(error => {
-                        const reason = error?.output?.statusCode
-                            ? `WhatsApp API status ${error.output.statusCode}`
-                            : error.message;
-                        log('CHANNEL', `could not verify admin access: ${reason}`);
-                    });
-                }
-                if (config.groupHistoryPilot && !historyPilotStarted) {
-                    historyPilotStarted = true;
-                    if (hasGroupHistoryRelay()) {
-                        void attachGroupHistoryPilot(sock).catch(() => log('HISTORY-PILOT', 'could not initialize group trigger'));
-                    } else {
-                        log('HISTORY-PILOT', 'Baileys history relay patch is missing');
+            }
+        },
+        onMessages: ({ messages, type }, sock, meta = {}) => {
+            const delivery = { upsertType: type || 'notify', firstSession: Boolean(meta.firstSession) };
+            incoming = incoming.then(async () => {
+                for (const message of messages || []) {
+                    try {
+                        await handleMessage(message, sock, delivery);
+                    } catch (error) {
+                        log('ERR', `could not handle message ${message?.key?.id ?? '?'}: ${describeError(error)}`);
                     }
                 }
-            }
-        });
-
-        let incoming = Promise.resolve();
-        const onMessages = async ({ messages, type }) => {
-            for (const message of messages) {
-                if (!message || !message.message || !isFresh(message, config.maxMessageAgeSeconds)) continue;
-
-                const sticker = message.message.stickerMessage;
-                if (config.debug && sticker && sticker.fileSha256) {
-                    analyzeIncomingSticker(sock, message, sticker)
-                        .catch((error) => log('ERR', `analysing incoming sticker: ${describeError(error)}`));
-                }
-
-                let command = parseCommand(message, config);
-                if (!message.key?.id || !message.key.remoteJid) continue;
-                const isCurrent = channelMode.capture();
-                const original = isCurrent && normalizeMessageContent(message.message)?.stickerMessage;
-                if (!command && original) {
-                    command = { kind: 'channel-sticker', channel: true, repost: true, sticker: original, isCurrent };
-                }
-                if (!command) continue;
-                if (command.channel) {
-                    if (type !== 'notify') continue;
-                    const authorized = await isChannelPublisher(sock, message.key, config.channelPublisherJid).catch(() => false);
-                    if (!authorized) continue;
-                }
-                if (!seen.add(message.key.id)) continue;
-                if (command.kind === 'channel-mode') {
-                    channelMode.setEnabled(command.enabled);
-                    void replyText(sock, message, command.enabled
-                        ? 'Mode Sticker Sound aktif. Kirim stiker untuk dipublikasikan. Ketik !stopsaluran untuk berhenti.'
-                        : 'Mode Sticker Sound berhenti. Stiker yang belum mulai dipublikasikan dibatalkan.');
-                    continue;
-                }
-                if (command.kind === 'channel-sticker') {
-                    void enqueueStickerCommand({ sock, config, queue: channelQueue, parallelJobs: 1 },
-                        message, command, handleChannelRepost);
-                    continue;
-                }
-                if (command.kind === 'help') {
-                    const helpConfig = command.channel ? { ...config, command: '!saluran' } : config;
-                    void replyText(sock, message, helpText(helpConfig, command.error));
-                    continue;
-                }
-
-                const { video } = command;
-                const sender = message.key.fromMe ? 'me' : (message.key.participant || message.key.remoteJid);
-                const range = command.range ? ` | range=${formatTimestamp(command.range.start)}+${command.range.length}s` : '';
-                log('IN', `${command.kind} command | chat=${message.key.remoteJid} | from=${sender} | ` + (video
-                    ? `video=${video.seconds ?? '?'}s ${formatKb(Number(video.fileLength || 0))} ${video.width ?? '?'}x${video.height ?? '?'}`
-                    : `link=${new URL(command.url).hostname}`) + range);
-
-                if (command.kind === 'sticker') {
-                    void enqueueStickerCommand({ sock, config, queue }, message, command);
-                    continue;
-                }
-
-                queue.run(() => handleTestCommand({ sock, config }, message, video))
-                    .catch((error) => log('ERR', `failed processing ${message.key.id} at step "${error.step || '?'}": ` +
-                        `${describeError(error)}\n${error.stack || ''}`));
-            }
-        };
-        sock.ev.on('messages.upsert', data => {
-            incoming = incoming.then(() => onMessages(data)).catch(error => {
-                log('ERR', `could not route incoming messages: ${describeError(error)}`);
             });
-        });
-    };
+        }
+    });
 
-    await connect();
+    return {
+        connection,
+        queue,
+        start: () => connection.start(),
+        stop: () => connection.stop(),
+        /** Waits for every job started so far (used by tests and shutdown). */
+        async settle() {
+            await incoming;
+            return Promise.all(jobs);
+        }
+    };
 }
 
-module.exports = { startBot, parseCommand, isFresh, createSeenSet, createChannelMode, videoOf, enqueueStickerCommand };
+/**
+ * Connects to WhatsApp and starts handling messages.
+ *
+ * @param {ReturnType<typeof import('./config').loadConfig>} config
+ */
+async function startBot(config) {
+    const bot = createBot(config);
+    log('CONFIG', `command ${config.command} | max ${config.maxSeconds}s | max frames ${config.maxFrames} | ` +
+        `audio ${config.audioKbps} kbps | lead ${config.audioLeadMs}ms | ${config.catchUpOnStart ? 'catches up on start' : 'new commands only on start'} | ` +
+        `missed during reconnections up to ${formatAge(config.maxMessageAgeSeconds)} | ` +
+        `job limit ${config.jobTimeoutMs / 1000}s | save files ${config.saveOutputs ? `yes (${config.outputsDir})` : 'no'} | ` +
+        `debug ${config.debug ? 'yes' : 'no'}`);
+    if (config.debug) log('CONFIG', `debug: ${config.testCommand} sends audio test variants; incoming sound stickers are analysed.`);
+    await bot.start();
+    return bot;
+}
+
+module.exports = {
+    startBot, createBot, runJob, classifyMessage, looksLikeCommandAttempt, messageAgeSeconds, parseCommand, createSeenSet, createChannelMode, videoOf
+};

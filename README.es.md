@@ -6,6 +6,11 @@
 
 [English](README.md) · **Español**
 
+La [sección de novedades del fork](README.md#features-added-in-this-fork) explica
+los recortes de video, la descarga por enlace y la publicación en canales.
+Las insignias y las descargas de ejecutables enlazan al proyecto original.
+Ejecuta el código fuente del fork para usar estas funciones.
+
 Un bot sencillo de WhatsApp que convierte un video en un **sticker animado que reproduce su sonido**.
 Envía un video con el texto `!a` a la cuenta de WhatsApp donde corre el bot y te responde con el sticker.
 
@@ -150,7 +155,7 @@ Requisitos:
    ```
 5. **Descarga e inicia el bot**
    ```powershell
-   git clone https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot.git
+   git clone https://github.com/revanapriyandi/whatsapp-sound-sticker-bot.git
    cd whatsapp-sound-sticker-bot
    npm ci
    npm start
@@ -183,7 +188,7 @@ Requisitos:
    ```
 4. **Descarga e inicia el bot**
    ```bash
-   git clone https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot.git
+   git clone https://github.com/revanapriyandi/whatsapp-sound-sticker-bot.git
    cd whatsapp-sound-sticker-bot
    npm ci
    npm start

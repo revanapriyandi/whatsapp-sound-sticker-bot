@@ -2,8 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseCommand, isFresh, createSeenSet } = require('../../src/bot');
+const { parseCommand, isFresh, createSeenSet, enqueueStickerCommand } = require('../../src/bot');
 const { clipDuration } = require('../../src/handlers');
+const { createQueue } = require('../../src/queue');
 
 const config = { command: '!a', testCommand: '!t', debug: false };
 const videoWith = (caption) => ({ key: { id: '1' }, message: { videoMessage: { caption, seconds: 5 } } });
@@ -22,8 +23,13 @@ test('parseCommand accepts videos sent as documents with a caption', () => {
 test('parseCommand ignores other messages', () => {
     assert.equal(parseCommand(videoWith('hello'), config), null);
     assert.equal(parseCommand(videoWith(undefined), config), null);
-    assert.equal(parseCommand({ message: { conversation: '!a' } }, config), null);
+    assert.equal(parseCommand({ message: { conversation: 'halo' } }, config), null);
     assert.equal(parseCommand({ message: null }, config), null);
+});
+
+test('a standalone sticker command opens usage help', () => {
+    assert.deepEqual(parseCommand({ message: { conversation: ' !A ' } }, config), { kind: 'help' });
+    assert.deepEqual(parseCommand({ message: { extendedTextMessage: { text: '!a' } } }, config), { kind: 'help' });
 });
 
 test('the test command only works in debug mode', () => {
@@ -52,4 +58,71 @@ test('clipDuration uses the real length capped at the maximum', () => {
     assert.equal(clipDuration(120, 120, 25), 25);
     assert.equal(clipDuration(null, 7, 25), 7);
     assert.equal(clipDuration(null, undefined, 25), 25);
+});
+
+const waitForReplies = () => new Promise(setImmediate);
+const stickerRequest = { key: { id: 'video-1', remoteJid: 'test@g.us', participant: 'test@lid', fromMe: false } };
+const stickerConfig = { ...config, maxParallelJobs: 1 };
+
+test('a queued video gets ordered reactions on its original message', async () => {
+    const queue = createQueue(1);
+    const first = Promise.withResolvers();
+    const occupied = queue.run(() => first.promise);
+    const reactions = [];
+    const sock = { async sendMessage(chat, { react }) {
+        assert.equal(chat, stickerRequest.key.remoteJid);
+        assert.deepEqual(react.key, stickerRequest.key);
+        reactions.push(react.text);
+    } };
+
+    const job = enqueueStickerCommand({ sock, config: stickerConfig, queue }, stickerRequest, {}, async ({ react }) => {
+        react('📤');
+        return true;
+    });
+    await waitForReplies();
+    assert.deepEqual(reactions, ['⏳']);
+
+    first.resolve();
+    await occupied;
+    await job;
+    await waitForReplies();
+    assert.deepEqual(reactions, ['⏳', '⚙️', '📤', '✅']);
+});
+
+test('a conversion failure gives a failure reaction and a quoted explanation', async () => {
+    const messages = [];
+    const sock = { async sendMessage(chat, content, options) { messages.push({ content, options }); } };
+
+    await enqueueStickerCommand({ sock, config: stickerConfig, queue: createQueue(1) }, stickerRequest, {}, async () => {
+        throw Object.assign(new Error('invalid input'), { step: 'convert (ffmpeg)' });
+    });
+    await waitForReplies();
+
+    assert.deepEqual(messages.flatMap(({ content }) => content.react ? [content.react.text] : []), ['⚙️', '❌']);
+    const explanation = messages.find(({ content }) => content.text);
+    assert.match(explanation.content.text, /mengonversi video/i);
+    assert.equal(explanation.options.quoted, stickerRequest);
+});
+
+test('a failed reaction does not stop conversion or the final reaction', async () => {
+    const reactions = [];
+    const sock = { async sendMessage(chat, { react }) {
+        reactions.push(react.text);
+        if (react.text === '⚙️') throw new Error('reaction unavailable');
+    } };
+
+    await enqueueStickerCommand({ sock, config: stickerConfig, queue: createQueue(1) }, stickerRequest, {}, async () => true);
+    await waitForReplies();
+
+    assert.deepEqual(reactions, ['⚙️', '✅']);
+});
+
+test('a rejected video gets a failure reaction while its handler explains why', async () => {
+    const reactions = [];
+    const sock = { async sendMessage(chat, { react }) { reactions.push(react.text); } };
+
+    await enqueueStickerCommand({ sock, config: stickerConfig, queue: createQueue(1) }, stickerRequest, {}, async () => false);
+    await waitForReplies();
+
+    assert.deepEqual(reactions, ['⚙️', '❌']);
 });

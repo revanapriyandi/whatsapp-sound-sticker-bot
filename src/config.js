@@ -66,6 +66,8 @@ function parseFlag(raw, fallback) {
  */
 function loadConfig(env = process.env, cwd = process.cwd()) {
     const debug = parseFlag(env.DEBUG, false);
+    const channelInvite = String(env.CHANNEL_INVITE ?? '').trim();
+    const channelPublisher = String(env.CHANNEL_PUBLISHER_NUMBER ?? '').trim();
 
     return Object.freeze({
         command: (env.COMMAND || '!a').trim().toLowerCase(),
@@ -81,6 +83,9 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
         maxParallelJobs: parseNumber(env.MAX_PARALLEL_JOBS, 2, { min: 1, max: 16 }),
         maxMessageAgeSeconds: 120,
         replyToMessage: parseFlag(env.REPLY_TO_MESSAGE, true),
+        groupHistoryPilot: parseFlag(env.GROUP_HISTORY_PILOT, false),
+        channelInvite: /^[\da-zA-Z]{15,64}$/.test(channelInvite) ? channelInvite : '',
+        channelPublisherJid: /^[1-9]\d{5,14}$/.test(channelPublisher) ? `${channelPublisher}@s.whatsapp.net` : '',
 
         sessionDir: path.resolve(cwd, env.SESSION_DIR || 'whatsapp_session'),
         pairingNumber: (env.PAIRING_NUMBER || '').replace(/\D/g, ''),

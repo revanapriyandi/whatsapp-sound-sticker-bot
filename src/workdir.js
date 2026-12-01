@@ -44,4 +44,24 @@ function pruneOldFolders(parent, keep) {
     }
 }
 
-module.exports = { createWorkDir, pruneOldFolders };
+/**
+ * Deletes temporary request folders left behind by a crash or a killed process.
+ * Folders of requests that are still running are younger than `maxAgeMs`.
+ *
+ * @returns {number} How many folders were removed.
+ */
+function sweepStaleWorkDirs(maxAgeMs = 60 * 60 * 1000, parent = os.tmpdir(), now = Date.now()) {
+    let removed = 0;
+    for (const name of fs.readdirSync(parent)) {
+        if (!name.startsWith('sound-sticker-')) continue;
+        const dir = path.join(parent, name);
+        try {
+            if (now - fs.statSync(dir).mtimeMs < maxAgeMs) continue;
+            fs.rmSync(dir, { recursive: true, force: true });
+            removed++;
+        } catch { /* already gone */ }
+    }
+    return removed;
+}
+
+module.exports = { createWorkDir, pruneOldFolders, sweepStaleWorkDirs };

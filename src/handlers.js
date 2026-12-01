@@ -1,5 +1,7 @@
 'use strict';
 
+const { publishChannelSticker, resolveChannel } = require('./whatsapp/channel');
+
 /**
  * Command handlers: turn a received video into one sound sticker (main command)
  * or into several variants that differ only in audio encoding (test command).
@@ -19,6 +21,8 @@ const { parseWebp } = require('./media/webp');
 const { validateOutputs } = require('./media/validate');
 const { sendSoundSticker } = require('./whatsapp/send');
 const { verifyUpload } = require('./whatsapp/verify');
+const { runFfmpeg } = require('./media/ffmpeg');
+const { downloadUrlClip } = require('./media/source-url');
 
 /** Audio variants sent by the test command. */
 const TEST_VARIANTS = Object.freeze([
@@ -49,12 +53,50 @@ function clipDuration(probedDuration, declaredSeconds, maxSeconds) {
  * @param {string} file
  */
 async function downloadAndProbe(sock, message, file) {
+    await downloadMessageVideo(sock, message, file);
+    return probeAndLog(file);
+}
+
+async function downloadMessageVideo(sock, message, file) {
     const data = await runStep('download video', () => downloadMediaMessage(message, 'buffer', {},
         { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }), { retries: 3 });
     fs.writeFileSync(file, /** @type {Buffer} */ (data));
+}
+
+async function probeAndLog(file) {
     const info = await runStep('probe video', () => probeVideo(file));
     log('VIDEO', `${describeVideo(info)} | duration=${info.duration ? `${info.duration.toFixed(2)}s` : '?'}`);
     return info;
+}
+
+/**
+ * Cuts `range` out of `input` with a frame-accurate re-encode (the clip is at
+ * most a few seconds long, so this is cheap).
+ */
+function trimVideo(input, output, { start, length }) {
+    return runFfmpeg(['-ss', String(start), '-i', input, '-t', String(length),
+        '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '18',
+        '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', output]);
+}
+
+/**
+ * Puts the video of `request` in `work.dir`: the WhatsApp video (optionally
+ * trimmed) or the requested clip of a link.
+ *
+ * @returns {Promise<string>} Path of the clip to convert.
+ */
+async function obtainVideo(sock, message, request, dir, maxSeconds) {
+    if (request.url) {
+        const range = request.range ?? { start: 0, length: maxSeconds };
+        return runStep('download link', () => downloadUrlClip(request.url, dir, range), { retries: 1 });
+    }
+    const original = path.join(dir, 'input.mp4');
+    await downloadMessageVideo(sock, message, original);
+    if (!request.range) return original;
+    const clip = path.join(dir, 'clip.mp4');
+    await runStep('trim video', () => trimVideo(original, clip, request.range));
+    fs.rmSync(original, { force: true });
+    return clip;
 }
 
 /**
@@ -83,28 +125,36 @@ async function syncAudioToAnimation(video, webp, ogg, requestedDuration, config)
 /**
  * Main command: video -> sticker with sound, sent as a reply to the request.
  *
- * @param {{ sock: any, config: any }} context
+ * @param {{ sock: any, config: any, react?: (text: string) => void }} context
  * @param {any} message Incoming `WAMessage`.
- * @param {any} videoMessage Its video payload.
+ * @param {{ video?: any, url?: string, range?: { start: number, length: number } | null }} request
  */
-async function handleStickerCommand({ sock, config }, message, videoMessage) {
+async function handleStickerCommand({ sock, config, react }, message, request) {
     const startedAt = Date.now();
     const chat = message.key.remoteJid;
+    const channel = request.channel ? await runStep('channel access', () => resolveChannel(sock, config.channelInvite)) : null;
     const work = createWorkDir(config);
-    const video = path.join(work.dir, 'input.mp4');
     const webp = path.join(work.dir, 'sticker.webp');
     const ogg = path.join(work.dir, 'audio.ogg');
 
     try {
-        const info = await downloadAndProbe(sock, message, video);
+        const video = await obtainVideo(sock, message, request, work.dir, config.maxSeconds);
+        const info = await probeAndLog(video);
+        if (!info.duration || info.duration < 0.3) {
+            await sock.sendMessage(chat, { text: 'Bagian video yang diminta kosong. Pastikan waktu potong tidak melebihi durasi video.' },
+                { quoted: message });
+            log('OUT', `rejected: empty clip | chat=${chat}`);
+            return false;
+        }
         if (!info.hasAudio) {
-            await sock.sendMessage(chat, { text: 'That video has no audio, so it cannot become a sticker with sound.' },
+            await sock.sendMessage(chat, { text: 'Video ini tidak memiliki jalur audio. Kirim video bersuara dengan caption yang sama.' },
                 { quoted: message });
             log('OUT', `rejected: video without audio | chat=${chat}`);
-            return;
+            return false;
         }
 
-        const duration = clipDuration(info.duration, videoMessage.seconds, config.maxSeconds);
+        const declared = request.video && !request.range ? request.video.seconds : null;
+        const duration = clipDuration(info.duration, declared, config.maxSeconds);
         const convertStartedAt = Date.now();
         const [sticker] = await runStep('convert (ffmpeg)', () => Promise.all([
             convertToSticker(video, webp, duration, { maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames }),
@@ -115,11 +165,21 @@ async function handleStickerCommand({ sock, config }, message, videoMessage) {
         const finalDuration = await syncAudioToAnimation(video, webp, ogg, duration, config);
         await validateOutputs(webp, ogg, finalDuration, config.maxStickerBytes);
 
+        react?.('📤');
         const sendStartedAt = Date.now();
-        const uploaded = await sendSoundSticker(sock, chat, {
+        const parts = {
             webpPath: webp,
             oggPath: ogg,
-            seconds: Math.max(1, Math.round(finalDuration)),
+            seconds: Math.max(1, Math.round(finalDuration))
+        };
+        if (channel) {
+            await runStep('publish channel', () => publishChannelSticker(sock, channel.jid, message.key.id, parts));
+            log('OUT', `sound sticker sent | channel=${channel.jid} | ${finalDuration.toFixed(1)}s`);
+            return true;
+        }
+
+        const uploaded = await sendSoundSticker(sock, chat, {
+            ...parts,
             quoted: config.replyToMessage ? message : undefined,
             debug: config.debug
         });
@@ -132,6 +192,7 @@ async function handleStickerCommand({ sock, config }, message, videoMessage) {
             `${work.persistent ? ` | files in ${path.relative(process.cwd(), work.dir)}` : ''}`);
 
         if (config.verifyUpload) await verifyUpload(uploaded, work.dir);
+        return true;
     } finally {
         work.cleanup();
     }
@@ -178,4 +239,4 @@ async function handleTestCommand({ sock, config }, message, videoMessage) {
     }
 }
 
-module.exports = { TEST_VARIANTS, clipDuration, handleStickerCommand, handleTestCommand };
+module.exports = { TEST_VARIANTS, clipDuration, trimVideo, handleStickerCommand, handleTestCommand };

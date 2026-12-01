@@ -13,6 +13,7 @@ const { assertFfmpegReady } = require('./media/ffmpeg');
 const { installStickerAudioPatch } = require('./sticker-audio-patch');
 const { installDecodeInspector } = require('./whatsapp/inspect');
 const { startBot } = require('./bot');
+const { sweepStaleWorkDirs } = require('./workdir');
 
 async function main() {
     // Many home networks advertise IPv6 without routing it; media downloads then
@@ -24,6 +25,13 @@ async function main() {
 
     silenceSignalSessionDumps();
     log('START', await assertFfmpegReady());
+
+    const sweep = () => {
+        const removed = sweepStaleWorkDirs();
+        if (removed) log('CLEANUP', `removed ${removed} leftover temp folder(s)`);
+    };
+    sweep();
+    setInterval(sweep, 30 * 60 * 1000).unref();
 
     installStickerAudioPatch(proto);
     if (config.debug) installDecodeInspector(proto, config.command);

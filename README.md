@@ -6,6 +6,10 @@
 
 **English** · [Español](README.es.md)
 
+This fork includes the [Airi bot features](#features-added-in-this-fork).
+The badges and executable downloads below refer to the original project.
+Run from source to use the fork's features.
+
 A small WhatsApp bot that turns a video into an **animated sticker that plays its sound**. Send a video
 with the caption `!a` to the WhatsApp account running the bot and it replies with the sticker.
 
@@ -151,7 +155,7 @@ Requirements:
    ```
 5. **Download and start the bot**
    ```powershell
-   git clone https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot.git
+   git clone https://github.com/revanapriyandi/whatsapp-sound-sticker-bot.git
    cd whatsapp-sound-sticker-bot
    npm ci
    npm start
@@ -184,7 +188,7 @@ Requirements:
    ```
 4. **Download and start the bot**
    ```bash
-   git clone https://github.com/DavidRamirez206/whatsapp-sound-sticker-bot.git
+   git clone https://github.com/revanapriyandi/whatsapp-sound-sticker-bot.git
    cd whatsapp-sound-sticker-bot
    npm ci
    npm start
@@ -264,6 +268,20 @@ Notes:
 - It also works in groups: any member can trigger it (see [risks](#5-running-a-bot-in-groups)).
 - WhatsApp clients that do not support stickers with sound show only the animation.
 
+### Features added in this fork
+
+- Receive progress reactions while a sticker is queued, converted, and sent.
+- Use `!a 0:05-0:10` as a video caption to select a time range, or send
+  `!a <video-link> 0:05-0:10` as a text message for a supported public video link.
+  URL-based requests require `yt-dlp`.
+- Publish to a WhatsApp Channel by setting `CHANNEL_INVITE` and
+  `CHANNEL_PUBLISHER_NUMBER`. The bot account must be a Channel admin or owner.
+  From the authorized private chat, send `!saluran` as text, then send the stickers
+  you want to post, and use `!stopsaluran` to cancel any that have not started
+  publishing. A video captioned `!saluran` converts and publishes a single sticker.
+  A successful reaction confirms WhatsApp accepted the post. Audio playback
+  depends on the WhatsApp client.
+
 ---
 
 ## Configuration
@@ -280,6 +298,9 @@ Settings are environment variables. The easiest way is a `.env` file next to the
 | `AUDIO_LEAD_MS` | `100` | Milliseconds skipped at the start of the audio to compensate WhatsApp's playback delay. Raise if the sound is late, lower/`0` if it is early. |
 | `MAX_PARALLEL_JOBS` | `2` | Videos converted at the same time. |
 | `REPLY_TO_MESSAGE` | `1` | Send the sticker as a reply to the request. |
+| `CHANNEL_INVITE` | *(empty)* | Code after `/channel/` in the destination's WhatsApp Channel URL. |
+| `CHANNEL_PUBLISHER_NUMBER` | *(empty)* | Authorized sender's phone number with country code, digits only. |
+| `YTDLP_PATH` | `yt-dlp` | Executable used to download supported video links. |
 | `SESSION_DIR` | `whatsapp_session` | Folder holding the WhatsApp credentials. |
 | `PAIRING_NUMBER` | *(empty)* | Phone number (digits, with country code) to log in with a pairing code instead of a QR code. |
 | `SAVE_OUTPUTS` | `0` | `1` keeps every received video and generated file in `OUTPUTS_DIR`. Off by default for privacy. |

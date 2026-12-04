@@ -94,7 +94,7 @@ function createConnection({ config, onMessages, onOpen, dependencies = {} }) {
     const {
         makeWASocket = baileys.default,
         useMultiFileAuthState = baileys.useMultiFileAuthState,
-        fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion,
+        fetchLatestBaileysVersion = baileys.fetchLatestWaWebVersion,
         makeCacheableSignalKeyStore = baileys.makeCacheableSignalKeyStore,
         backoff = BACKOFF,
         watchdogIntervalMs = WATCHDOG_INTERVAL_MS
